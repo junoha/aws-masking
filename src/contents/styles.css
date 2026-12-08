@@ -14,7 +14,8 @@ body:not([data-aws_masking_disabled="true"]) {
   &[data-aws_masking_access_key_ids="true"]
     span[data-aws_masking_access_key_id="true"],
   &[data-aws_masking_secret_access_keys="true"]
-    span[data-aws_masking_secret_access_key="true"] {
+    span[data-aws_masking_secret_access_key="true"],
+  &[data-aws_masking_custom="true"] span[data-aws_masking_custom="true"] {
     filter: blur(var(--aws-masking-blur));
   }
 
@@ -59,6 +60,16 @@ body:not([data-aws_masking_disabled="true"]) {
         text-shadow: var(--aws-masking-shadow-light) !important;
       }
     }
+
+    /* Custom strings */
+    &[data-aws_masking_custom="true"] {
+      textarea[data-aws_masking_custom="true"],
+      input[type="text"][data-aws_masking_custom="true"],
+      input[type="search"][data-aws_masking_custom="true"] {
+        color: transparent !important;
+        text-shadow: var(--aws-masking-shadow-light) !important;
+      }
+    }
   }
 
   /* Input masking - Dark mode */
@@ -98,6 +109,16 @@ body:not([data-aws_masking_disabled="true"]) {
       textarea[data-aws_masking_secret_access_key="true"],
       input[type="text"][data-aws_masking_secret_access_key="true"],
       input[type="search"][data-aws_masking_secret_access_key="true"] {
+        color: transparent !important;
+        text-shadow: var(--aws-masking-shadow-dark) !important;
+      }
+    }
+
+    /* Custom strings */
+    &[data-aws_masking_custom="true"] {
+      textarea[data-aws_masking_custom="true"],
+      input[type="text"][data-aws_masking_custom="true"],
+      input[type="search"][data-aws_masking_custom="true"] {
         color: transparent !important;
         text-shadow: var(--aws-masking-shadow-dark) !important;
       }

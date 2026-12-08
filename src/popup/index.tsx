@@ -1,3 +1,4 @@
+import { Storage } from "@plasmohq/storage";
 import { useStorage } from "@plasmohq/storage/hook";
 
 import Switch from "~lib/components/Switch";
@@ -6,15 +7,45 @@ import "./index.css";
 
 import clsx from "clsx";
 import iconSrc from "data-url:../../assets/icon.png";
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 
-import { defaultSettings, type Settings } from "~lib/types";
+import {
+  CUSTOM_STRINGS_KEY,
+  defaultSettings,
+  SETTINGS_KEY,
+  type Settings
+} from "~lib/types";
+
+// Custom strings may contain account names / federated users, so they stay in
+// `local` (never synced to the browser account), unlike the built-in toggles.
+const localStore = new Storage({ area: "local" });
 
 function IndexPopup() {
   const [settings, setSettings] = useStorage<Settings>(
-    "AWS_MASKING_SETTINGS",
+    SETTINGS_KEY,
     defaultSettings
   );
+  const [customStrings, setCustomStrings] = useStorage<string[]>(
+    { key: CUSTOM_STRINGS_KEY, instance: localStore },
+    []
+  );
+  const [draft, setDraft] = useState("");
+
+  const handleAddCustomString = useCallback(() => {
+    setCustomStrings((prev = []) => {
+      const value = draft.trim();
+      if (value === "") return prev;
+      // Case-insensitive de-dupe to match the content-script matcher.
+      if (prev.some((s) => s.toLowerCase() === value.toLowerCase()))
+        return prev;
+      return [...prev, value];
+    });
+    setDraft("");
+  }, [draft]);
+
+  const handleRemoveCustomString = useCallback((index: number) => {
+    setCustomStrings((prev = []) => prev.filter((_, i) => i !== index));
+  }, []);
 
   const handleChangeEnabled = useCallback((checked: boolean) => {
     setSettings((prev) => ({
@@ -99,6 +130,49 @@ function IndexPopup() {
           checked={settings.maskSecretAccessKeys}
           onChange={handleChangeMaskSecretAccessKeys}
         />
+
+        <hr className="border-white/20" />
+
+        <div className="flex flex-col gap-2">
+          <span className="text-xs uppercase tracking-wide opacity-60">
+            Custom strings
+          </span>
+          <div className="flex gap-1.5">
+            <input
+              className="min-w-0 flex-grow rounded border border-white/25 bg-white/10 px-2 py-1 text-sm text-white placeholder:text-white/40"
+              placeholder="Add a string…"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleAddCustomString();
+              }}
+            />
+            <button
+              type="button"
+              className="flex-none rounded bg-primary px-3 py-1 text-sm font-bold text-secondary"
+              onClick={handleAddCustomString}>
+              Add
+            </button>
+          </div>
+          <ul className="flex flex-col gap-1.5">
+            {(customStrings ?? []).map((str, i) => (
+              <li
+                key={`${str}-${i}`}
+                className="flex items-center gap-2 rounded border border-white/15 bg-white/5 py-1 pl-2.5 pr-1.5">
+                <span className="min-w-0 flex-grow break-all font-mono text-xs">
+                  {str}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${str}`}
+                  className="flex-none rounded bg-white/10 px-1.5 text-sm leading-none"
+                  onClick={() => handleRemoveCustomString(i)}>
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
     </div>
   );

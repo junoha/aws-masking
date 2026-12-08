@@ -1,6 +1,6 @@
 import type { PlasmoCSConfig } from "plasmo";
 
-import type { Settings } from "~lib/types";
+import type { AppliedSettings } from "~lib/types";
 
 export const config: PlasmoCSConfig = {
   matches: [
@@ -23,19 +23,35 @@ export const annotatePatterns = {
   secretAccessKey: ["[a-zA-Z0-9+/]{40}"]
 } as const;
 
-chrome.runtime.sendMessage({ method: "GET_SETTINGS" }, (settings: Settings) => {
-  _applySettings(settings);
-  _setupObserver();
-});
+// User-registered literal strings to mask (e.g. account name, federated user).
+// Matched as case-insensitive literal substrings, NOT as word-bounded patterns:
+// these strings contain "@", "/", "." etc. where \b boundaries would fail.
+let customStrings: string[] = [];
+
+const _escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+chrome.runtime.sendMessage(
+  { method: "GET_SETTINGS" },
+  (settings: AppliedSettings) => {
+    _applySettings(settings);
+    _setupObserver();
+  }
+);
 
 chrome.runtime.onMessage.addListener((message, _sender, _sendResponse) => {
   if (message.method === "UPDATE_SETTINGS") {
-    const settings = message.settings as Settings;
+    const settings = message.settings as AppliedSettings;
     _applySettings(settings);
+    // Re-scan existing content: a newly added custom string has no spans yet,
+    // so on a static page (no DOM mutation) it would otherwise stay unmasked
+    // until the next mutation. (Removing a string leaves its already-wrapped
+    // spans in place until reload — over-masking, which is the safe direction.)
+    _annotateTexts(document.body);
+    _observeInputs(document.body);
   }
 });
 
-const _applySettings = (settings: Settings) => {
+const _applySettings = (settings: AppliedSettings) => {
   document.body.dataset.aws_masking_disabled = settings.disabled.toString();
   document.body.dataset.aws_masking_inputs = settings.maskInputs.toString();
   document.body.dataset.aws_masking_account_ids =
@@ -45,7 +61,46 @@ const _applySettings = (settings: Settings) => {
     settings.maskAccessKeyIds.toString();
   document.body.dataset.aws_masking_secret_access_keys =
     settings.maskSecretAccessKeys.toString();
+
+  // Keep only non-empty trimmed strings; an empty regex would match zero-width
+  // and loop forever in the exec() scan below.
+  customStrings = (settings.customStrings ?? [])
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  document.body.dataset.aws_masking_custom = (
+    customStrings.length > 0
+  ).toString();
 };
+
+// Build the data-attr -> RegExp[] mapping for one scan. Built-in patterns are
+// word-bounded and case-sensitive; custom strings are literal, unbounded and
+// case-insensitive.
+const _buildMatchers = (): { dataAttr: string; regexes: () => RegExp[] }[] => [
+  {
+    dataAttr: "aws_masking_arn",
+    regexes: () =>
+      annotatePatterns.arn.map((p) => new RegExp(`\\b${p}\\b`, "g"))
+  },
+  {
+    dataAttr: "aws_masking_account_id",
+    regexes: () =>
+      annotatePatterns.accountId.map((p) => new RegExp(`\\b${p}\\b`, "g"))
+  },
+  {
+    dataAttr: "aws_masking_access_key_id",
+    regexes: () =>
+      annotatePatterns.accessKeyId.map((p) => new RegExp(`\\b${p}\\b`, "g"))
+  },
+  {
+    dataAttr: "aws_masking_secret_access_key",
+    regexes: () =>
+      annotatePatterns.secretAccessKey.map((p) => new RegExp(`\\b${p}\\b`, "g"))
+  },
+  {
+    dataAttr: "aws_masking_custom",
+    regexes: () => customStrings.map((s) => new RegExp(_escapeRegExp(s), "gi"))
+  }
+];
 
 let observer: MutationObserver;
 
@@ -86,55 +141,84 @@ const _annotateTexts = (node: Element) => {
       _annotateTexts(child)
     );
   } else {
-    const mappings = {
-      aws_masking_arn: annotatePatterns.arn,
-      aws_masking_account_id: annotatePatterns.accountId,
-      aws_masking_access_key_id: annotatePatterns.accessKeyId,
-      aws_masking_secret_access_key: annotatePatterns.secretAccessKey
-    };
-
-    if (node.parentElement.dataset.aws_masking_arn === "true")
-      delete mappings.aws_masking_arn;
-    if (node.parentElement.dataset.aws_masking_account_id === "true")
-      delete mappings.aws_masking_account_id;
-    if (node.parentElement.dataset.aws_masking_access_key_id === "true")
-      delete mappings.aws_masking_access_key_id;
-    if (node.parentElement.dataset.aws_masking_secret_access_key === "true")
-      delete mappings.aws_masking_secret_access_key;
+    const matchers = _buildMatchers().filter(
+      ({ dataAttr }) => node.parentElement.dataset[dataAttr] !== "true"
+    );
 
     const nodeVal = node.nodeValue;
-    const fragment = document.createDocumentFragment();
-    let lastIdx = 0;
-    let matchFound = false;
-    for (const [dataAttr, patterns] of Object.entries(mappings)) {
-      for (const pattern of patterns) {
-        const regexPattern = new RegExp(`\\b${pattern}\\b`, "g");
+
+    // Collect every match across all categories, then merge overlapping and
+    // adjacent matches into covered segments and emit one span per segment.
+    //
+    // Earlier code shared one lastIdx across all regexes and broke after the
+    // first matching category. Collecting all hits fixes that, but simply
+    // dropping an overlapping hit leaks plain text two ways: (1) a partially
+    // overlapping match's tail (e.g. "foobar"+"barbaz" over "foobarbaz") would
+    // be sliced out as plain text; (2) a built-in and a custom hit covering the
+    // same range would keep only the first category's data-attr, so if that
+    // built-in's toggle is off the text shows in plain even though a custom
+    // string matched. Merging into segments and tagging each span with EVERY
+    // contributing data-attr avoids both: the whole matched union is wrapped,
+    // and a segment blurs if ANY of its categories is enabled.
+    type Hit = { start: number; end: number; dataAttr: string };
+    const hits: Hit[] = [];
+    for (const { dataAttr, regexes } of matchers) {
+      for (const regexPattern of regexes()) {
         let match: RegExpExecArray;
         while ((match = regexPattern.exec(nodeVal))) {
-          const matchText = match[0];
-          if (lastIdx !== match.index) {
-            const nonMatchedText = document.createTextNode(
-              nodeVal.slice(lastIdx, match.index)
-            );
-            fragment.appendChild(nonMatchedText);
+          if (match[0].length === 0) {
+            // Defensive: a zero-width match would not advance lastIndex.
+            regexPattern.lastIndex++;
+            continue;
           }
-          const span = document.createElement("span");
-          span.dataset[dataAttr] = "true";
-          span.textContent = matchText;
-          fragment.appendChild(span);
-          lastIdx = regexPattern.lastIndex;
-          matchFound = true;
+          hits.push({
+            start: match.index,
+            end: match.index + match[0].length,
+            dataAttr
+          });
         }
       }
-      if (matchFound) break;
+    }
+    if (hits.length === 0) return;
+
+    hits.sort((a, b) => a.start - b.start || b.end - a.end);
+
+    // Merge into contiguous covered segments (a new hit starting at or before
+    // the current end extends it; sorted-by-start guarantees no gap inside).
+    type Segment = { start: number; end: number; attrs: Set<string> };
+    const segments: Segment[] = [];
+    for (const hit of hits) {
+      const seg = segments[segments.length - 1];
+      if (seg && hit.start <= seg.end) {
+        seg.end = Math.max(seg.end, hit.end);
+        seg.attrs.add(hit.dataAttr);
+      } else {
+        segments.push({
+          start: hit.start,
+          end: hit.end,
+          attrs: new Set([hit.dataAttr])
+        });
+      }
+    }
+
+    const fragment = document.createDocumentFragment();
+    let lastIdx = 0;
+    for (const seg of segments) {
+      if (seg.start > lastIdx) {
+        fragment.appendChild(
+          document.createTextNode(nodeVal.slice(lastIdx, seg.start))
+        );
+      }
+      const span = document.createElement("span");
+      for (const attr of seg.attrs) span.dataset[attr] = "true";
+      span.textContent = nodeVal.slice(seg.start, seg.end);
+      fragment.appendChild(span);
+      lastIdx = seg.end;
     }
     if (lastIdx < nodeVal.length) {
-      const nonMatchedEndText = document.createTextNode(nodeVal.slice(lastIdx));
-      fragment.appendChild(nonMatchedEndText);
+      fragment.appendChild(document.createTextNode(nodeVal.slice(lastIdx)));
     }
-    if (matchFound) {
-      node.parentNode.replaceChild(fragment, node);
-    }
+    node.parentNode.replaceChild(fragment, node);
   }
 };
 
@@ -145,19 +229,8 @@ const _handleChangeInput = (e: Event) => {
 const _annotateInput = (input: HTMLInputElement) => {
   const value = input.value;
 
-  const mappings = {
-    aws_masking_arn: annotatePatterns.arn,
-    aws_masking_account_id: annotatePatterns.accountId,
-    aws_masking_access_key_id: annotatePatterns.accessKeyId,
-    aws_masking_secret_access_key: annotatePatterns.secretAccessKey
-  };
-
-  for (const [dataAttr, patterns] of Object.entries(mappings)) {
-    const matched = patterns.some((pattern) => {
-      const regexPattern = new RegExp(`\\b${pattern}\\b`, "g");
-      return regexPattern.test(value);
-    });
-
+  for (const { dataAttr, regexes } of _buildMatchers()) {
+    const matched = regexes().some((regexPattern) => regexPattern.test(value));
     input.dataset[dataAttr] = matched.toString();
   }
 };
